@@ -1,8 +1,7 @@
 
 import { useEffect, useRef, useState } from "react";
 import "./App.css";
-
-const API = (import.meta.env.VITE_API_URL || "http://127.0.0.1:8001").replace(/\/$/, "");
+const API = (import.meta.env.VITE_API_URL || "https://dubverse-lite-backend.onrender.com").replace(/\/$/, "");
 const MAX_BYTES = 100 * 1024 * 1024;
 const EXTENSIONS = [".mp4", ".mov", ".webm", ".mkv"];
 
@@ -18,7 +17,7 @@ function getSavedFilename(data) {
 
 function getRequestErrorMessage(error, fallback) {
   if (error instanceof TypeError) {
-    return `Could not connect to the backend at ${API}. Check that FastAPI is running and allows this website's origin.`;
+    return `Could not connect to the backend at ${API}. Check that the backend is running and allows this website's origin.`;
   }
 
   return error.message || fallback;
@@ -89,7 +88,7 @@ export default function App() {
     if (!file) return;
 
     setStatus("uploading");
-    setMessage("Uploading video to your local backend…");
+    setMessage("Uploading video to the server…");
 
     try {
       const form = new FormData();
@@ -291,7 +290,7 @@ export default function App() {
 
         <div className="nav-right">
           <span className="local">
-            <i /> Local prototype
+            <i /> Cloud prototype
           </span>
           <a
             className="docs"
@@ -471,7 +470,7 @@ export default function App() {
               </div>
 
               <div className="privacy">
-                ⌑ &nbsp; Video is sent to your local FastAPI server.
+                ⌑ &nbsp; Video is sent to the DubVerse Lite backend.
               </div>
             </section>
 
@@ -616,8 +615,8 @@ export default function App() {
             <article>
               <span>02</span>
               <h3>Translate</h3>
-              <p>Argos Translate creates Urdu text for each segment.</p>
-              <small>ARGOS TRANSLATE</small>
+              <p>Gemini AI translates each English segment into Urdu.</p>
+              <small>GEMINI AI</small>
             </article>
 
             <article>
