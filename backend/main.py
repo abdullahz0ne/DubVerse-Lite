@@ -44,12 +44,23 @@ gemini_client = (
 
 app = FastAPI(title="DubVerse Lite API")
 
+
 # Allow the React frontend to communicate with FastAPI.
 cors_origins = [
-    origin.strip()
-    for origin in os.getenv("CORS_ALLOWED_ORIGINS", "").split(",")
-    if origin.strip()
+    "https://dub-verse-lite.vercel.app",
 ]
+
+# Also allow additional origins configured in the environment.
+extra_origins = os.getenv("CORS_ALLOWED_ORIGINS", "")
+cors_origins.extend(
+    origin.strip()
+    for origin in extra_origins.split(",")
+    if origin.strip()
+)
+
+# Remove duplicate origins.
+cors_origins = list(set(cors_origins))
+
 app.add_middleware(
     CORSMiddleware,
     allow_origins=cors_origins,
@@ -58,6 +69,7 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
 
 # ---------------------------------------------------------------------------
 # Paths and constants
