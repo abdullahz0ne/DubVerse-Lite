@@ -22,7 +22,6 @@ from pydantic import BaseModel, Field
 
 from faster_whisper import WhisperModel
 from piper import PiperVoice
-import argostranslate.translate
 import requests
 # Load environment variables from backend/.env
 load_dotenv()
@@ -46,9 +45,15 @@ gemini_client = (
 app = FastAPI(title="DubVerse Lite API")
 
 # Allow the React frontend to communicate with FastAPI.
+cors_origins = [
+    origin.strip()
+    for origin in os.getenv("CORS_ALLOWED_ORIGINS", "").split(",")
+    if origin.strip()
+]
 app.add_middleware(
     CORSMiddleware,
-    allow_origin_regex=r"^http://(localhost|127\.0\.0\.1):(5173|5174|4173|3000)$",
+    allow_origins=cors_origins,
+    allow_origin_regex=r"^https?://(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$",
     allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -76,7 +81,11 @@ PIPER_MODEL_PATH = os.getenv(
     "PIPER_MODEL_PATH",
     str(BASE_DIR / "Voices" / "ur_PK-fasih-medium-model.onnx")
 )
-piper_voice = PiperVoice.load(PIPER_MODEL_PATH)
+
+
+@lru_cache(maxsize=1)
+def get_piper_voice() -> PiperVoice:
+    return PiperVoice.load(PIPER_MODEL_PATH)
 
 
 # ---------------------------------------------------------------------------
@@ -661,7 +670,6 @@ def translate_segments(request: TranslationRequest):
             detail=f"Gemini translation failed: {str(e)}"
         )
 
-
 # Urdu text-to-speech request model.
 class SynthesizeRequest(BaseModel):
     text: str = Field(min_length=1, max_length=5000)
@@ -672,22 +680,28 @@ def synthesize_urdu(request: SynthesizeRequest):
     text = request.text.strip()
 
     if not text:
-        raise HTTPException(status_code=400, detail="Text cannot be empty.")
+        raise HTTPException(
+            status_code=400,
+            detail="Text cannot be empty."
+        )
 
     output_filename = f"{uuid4().hex}.wav"
     output_path = AUDIO_DIR / output_filename
 
     try:
+        voice = get_piper_voice()
+
         with wave.open(str(output_path), "wb") as wav:
             wav.setnchannels(1)
             wav.setsampwidth(2)
-            wav.setframerate(piper_voice.config.sample_rate)
+            wav.setframerate(voice.config.sample_rate)
 
-            for chunk in piper_voice.synthesize(text):
+            for chunk in voice.synthesize(text):
                 wav.writeframes(chunk.audio_int16_bytes)
 
         if output_path.stat().st_size <= 44:
             output_path.unlink(missing_ok=True)
+
             raise HTTPException(
                 status_code=500,
                 detail="Speech generation produced no audio."
@@ -704,6 +718,7 @@ def synthesize_urdu(request: SynthesizeRequest):
 
     except Exception as error:
         output_path.unlink(missing_ok=True)
+
         raise HTTPException(
             status_code=500,
             detail=f"Speech generation failed: {str(error)}"
@@ -947,19 +962,23 @@ class DubWorkflowRequest(BaseModel):
 
 
 def run_dub_workflow(saved_filename: str, video_path: Path):
-    """Does the actual dubbing. Raises HTTPException on any failure; the
-    endpoint below turns every failure into a 'failed' status in the database."""
+    """Processes video, transcribes speech, translates it,
+    generates Urdu audio and exports the dubbed video."""
 
     ffmpeg_path = shutil.which("ffmpeg")
+
     if not ffmpeg_path:
-        raise HTTPException(status_code=500, detail="FFmpeg was not found.")
+        raise HTTPException(
+            status_code=500,
+            detail="FFmpeg was not found."
+        )
 
     source_audio_path = AUDIO_DIR / f"{uuid4().hex}.wav"
     dubbed_audio_path = AUDIO_DIR / f"{uuid4().hex}.wav"
     output_path = None
 
     try:
-        # 2. Extract the original audio.
+        # 1. Extract original audio.
         extract_command = [
             ffmpeg_path, "-y",
             "-i", str(video_path),
@@ -979,14 +998,17 @@ def run_dub_workflow(saved_filename: str, video_path: Path):
                 timeout=180
             )
         except subprocess.TimeoutExpired:
-            raise HTTPException(status_code=504, detail="Audio extraction timed out.")
+            raise HTTPException(
+                status_code=504,
+                detail="Audio extraction timed out."
+            )
         except subprocess.CalledProcessError as error:
             raise HTTPException(
                 status_code=500,
                 detail=f"Audio extraction failed: {error.stderr[-1500:]}"
             )
 
-        # 3. Transcribe the English audio.
+        # 2. Transcribe English audio.
         try:
             segments, info = get_whisper_model().transcribe(
                 str(source_audio_path),
@@ -1002,6 +1024,7 @@ def run_dub_workflow(saved_filename: str, video_path: Path):
                 for segment in segments
                 if segment.text.strip()
             ]
+
         except Exception as error:
             raise HTTPException(
                 status_code=500,
@@ -1020,19 +1043,20 @@ def run_dub_workflow(saved_filename: str, video_path: Path):
                 detail=f"This workflow expects English speech. Detected: {info.language}"
             )
 
-        # 4. Translate each segment into Urdu and synthesize its voice.
-        sample_rate = piper_voice.config.sample_rate
-        audio_clips = []
-        saved_segments = []
-
+        # 3. Translate dialogue and prepare Urdu voice.
         try:
-            # 1. Translate all transcript segments together using Gemini.
             translated_texts = translate_segments_with_gemini(
                 transcript_segments,
                 target_language="ur"
             )
 
-            # 2. Generate Urdu speech for each translated segment.
+            voice = get_piper_voice()
+            sample_rate = voice.config.sample_rate
+
+            audio_clips = []
+            saved_segments = []
+
+            # 4. Generate Urdu speech for every segment.
             for segment, translated_text in zip(
                 transcript_segments,
                 translated_texts
@@ -1047,7 +1071,7 @@ def run_dub_workflow(saved_filename: str, video_path: Path):
                 if not translated_text.strip():
                     continue
 
-                chunks = list(piper_voice.synthesize(translated_text))
+                chunks = list(voice.synthesize(translated_text))
 
                 if not chunks:
                     continue
@@ -1056,16 +1080,18 @@ def run_dub_workflow(saved_filename: str, video_path: Path):
                     chunk.audio_int16_bytes for chunk in chunks
                 )
 
-                clip = (
-                    np.frombuffer(pcm_bytes, dtype=np.int16)
-                    .astype(np.float32)
-                )
+                clip = np.frombuffer(
+                    pcm_bytes,
+                    dtype=np.int16
+                ).astype(np.float32)
+
                 clip /= 32768.0
+
                 audio_clips.append({
-    "start": segment["start"],
-    "end": segment["end"],
-    "audio": clip
-})
+                    "start": segment["start"],
+                    "end": segment["end"],
+                    "audio": clip
+                })
 
         except Exception as error:
             raise HTTPException(
@@ -1079,33 +1105,49 @@ def run_dub_workflow(saved_filename: str, video_path: Path):
                 detail="No Urdu voice segments could be generated."
             )
 
-        # 3. Save the transcript/translation.
-        # A storage problem should not discard a successful dub.
+        # 5. Save translated transcript.
         try:
-            save_transcript_segments(saved_filename, saved_segments)
+            save_transcript_segments(
+                saved_filename,
+                saved_segments
+            )
         except Exception as error:
             print(
                 f"Warning: could not save transcript segments: {error}"
             )
 
-               # 4. Build Urdu audio timeline using original timestamps
+        # 6. Build Urdu audio timeline using original timestamps.
         try:
             with wave.open(str(source_audio_path), "rb") as source_wav:
                 original_duration = (
-                    source_wav.getnframes() / source_wav.getframerate()
+                    source_wav.getnframes() /
+                    source_wav.getframerate()
                 )
 
-            total_samples = int(np.ceil(original_duration * sample_rate))
-            timeline = np.zeros(total_samples, dtype=np.float32)
+            total_samples = int(
+                np.ceil(original_duration * sample_rate)
+            )
 
-            for index, item in enumerate(audio_clips):
-                start_sample = int(round(item["start"] * sample_rate))
-                end_sample = int(round(item["end"] * sample_rate))
+            timeline = np.zeros(
+                total_samples,
+                dtype=np.float32
+            )
+
+            for item in audio_clips:
+                start_sample = int(
+                    round(item["start"] * sample_rate)
+                )
+
+                end_sample = int(
+                    round(item["end"] * sample_rate)
+                )
 
                 if start_sample >= total_samples:
                     continue
 
-                slot_samples = min(end_sample, total_samples) - start_sample
+                slot_samples = (
+                    min(end_sample, total_samples) - start_sample
+                )
 
                 if slot_samples <= 0:
                     continue
@@ -1115,12 +1157,9 @@ def run_dub_workflow(saved_filename: str, video_path: Path):
                 slot_duration = slot_samples / sample_rate
                 clip_duration = len(clip) / sample_rate
 
-                # Speed up clips that are longer than their available time.
+                # Speed up speech if it exceeds the original segment duration.
                 if clip_duration > slot_duration:
                     tempo = clip_duration / slot_duration
-
-                    # FFmpeg atempo accepts values from 0.5 to 2.0.
-                    # Chain filters when a higher speed is required.
                     filters = []
 
                     while tempo > 2.0:
@@ -1129,8 +1168,13 @@ def run_dub_workflow(saved_filename: str, video_path: Path):
 
                     filters.append(f"atempo={tempo:.6f}")
 
-                    input_temp = AUDIO_DIR / f"temp_input_{uuid4().hex}.wav"
-                    output_temp = AUDIO_DIR / f"temp_output_{uuid4().hex}.wav"
+                    input_temp = (
+                        AUDIO_DIR / f"temp_input_{uuid4().hex}.wav"
+                    )
+
+                    output_temp = (
+                        AUDIO_DIR / f"temp_output_{uuid4().hex}.wav"
+                    )
 
                     try:
                         sf.write(
@@ -1166,13 +1210,14 @@ def run_dub_workflow(saved_filename: str, video_path: Path):
                         input_temp.unlink(missing_ok=True)
                         output_temp.unlink(missing_ok=True)
 
-                # Keep the audio within its allocated segment duration.
+                # Keep audio inside its allocated segment.
                 clip = clip[:slot_samples]
 
                 end_sample = start_sample + len(clip)
+
                 timeline[start_sample:end_sample] += clip
 
-            # Prevent clipping when translated segments overlap.
+            # Prevent clipping when segments overlap.
             peak = float(np.max(np.abs(timeline)))
 
             if peak > 0.98:
@@ -1191,7 +1236,7 @@ def run_dub_workflow(saved_filename: str, video_path: Path):
                 detail=f"Audio timeline creation failed: {str(error)}"
             )
 
-        # 6. Combine the complete video with the Urdu audio.
+        # 7. Combine original video and Urdu audio.
         output_filename = f"dubbed_{uuid4().hex}.mp4"
         output_path = UPLOAD_DIR / output_filename
 
@@ -1219,15 +1264,20 @@ def run_dub_workflow(saved_filename: str, video_path: Path):
             )
         except subprocess.TimeoutExpired:
             output_path.unlink(missing_ok=True)
-            raise HTTPException(status_code=504, detail="Video export timed out.")
+
+            raise HTTPException(
+                status_code=504,
+                detail="Video export timed out."
+            )
         except subprocess.CalledProcessError as error:
             output_path.unlink(missing_ok=True)
+
             raise HTTPException(
                 status_code=500,
                 detail=f"Video export failed: {error.stderr[-1500:]}"
             )
 
-        # Success: record the output file and clear any old error.
+        # 8. Update project status.
         update_project_status(
             saved_filename,
             "completed",
@@ -1242,10 +1292,8 @@ def run_dub_workflow(saved_filename: str, video_path: Path):
         )
 
     finally:
-        # Temporary audio files are always cleaned up.
         source_audio_path.unlink(missing_ok=True)
         dubbed_audio_path.unlink(missing_ok=True)
-
 
 @app.post("/dub-workflow/{saved_filename}")
 def dub_workflow(saved_filename: str, request: DubWorkflowRequest):
